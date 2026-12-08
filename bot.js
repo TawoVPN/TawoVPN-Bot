@@ -131,7 +131,6 @@ async function paymentButtons(orderId) {
     [Markup.button.callback("👝 پرداخت با کیف پول", `wallet:${orderId}`)]
   ]);
 }
-
 async function showPayment(ctx, order) {
   await ctx.reply(
     `🧾 وی پی ان ${money(order.package_gb)} گیگ\n` +
