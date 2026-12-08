@@ -1,4 +1,3 @@
-```javascript
 const { Telegraf, Markup } = require("telegraf");
 const { createClient } = require("@supabase/supabase-js");
 const express = require("express");
@@ -6,19 +5,22 @@ const express = require("express");
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const ADMIN_ID = 8975624629;
-const SUPPORT = "@twhanr";
+const SUPPORT = "twhanr";
 const CARD = "6219861959654764";
 const CARD_OWNER = "طاها نوذری جویباری";
 const PORT = process.env.PORT || 3000;
 
 if (!BOT_TOKEN || !SUPABASE_URL || !SUPABASE_KEY) {
-  throw new Error("BOT_TOKEN, SUPABASE_URL و SUPABASE_KEY باید تنظیم شوند.");
+  throw new Error("Missing environment variables");
 }
 
 const bot = new Telegraf(BOT_TOKEN);
 const db = createClient(SUPABASE_URL, SUPABASE_KEY);
 const app = express();
+
+app.use(express.json());
 
 const packages = [
   { gb: 10, price: 70000 },
@@ -29,35 +31,56 @@ const packages = [
   { gb: 100, price: 700000 }
 ];
 
-const mainKeyboard = Markup.keyboard([
+const keyboard = Markup.keyboard([
   ["خرید اشتراک🛍️", "تمدید سرویس🗂️"],
   ["سرویس های من🌀", "کیف پول👝"],
   ["پشتیبانی☎️", "حساب من👤"],
   ["اموزش اتصال📲"]
 ]).resize();
 
-function isAdmin(ctx) {
-  return Number(ctx.from?.id) === ADMIN_ID;
+function admin(ctx) {
+  return Number(ctx.from.id) === ADMIN_ID;
 }
 
-function money(value) {
-  return Number(value || 0).toLocaleString("fa-IR");
+function money(n) {
+  return Number(n || 0).toLocaleString("fa-IR");
 }
 
-function safe(value) {
-  return String(value ?? "").replace(/[<>&]/g, "");
+function clean(s) {
+  return String(s || "").replace(/[<>&]/g, "");
 }
 
-async function setState(id, state) {
+function parseNumber(value) {
+  const digits = {
+    "۰": "0", "۱": "1", "۲": "2", "۳": "3",
+    "۴": "4", "۵": "5", "۶": "6", "۷": "7",
+    "۸": "8", "۹": "9",
+    "٠": "0", "١": "1", "٢": "2",
+    "٣": "3", "٤": "4", "٥": "5",
+    "٦": "6", "٧": "7", "٨": "8", "٩": "9"
+  };
+
+  const result = String(value)
+    .replace(/[۰-۹٠-٩]/g, c => digits[c])
+    .replace(/[,\s،٬٫.]/g, "");
+
+  if (!/^\d+$/.test(result)) return 0;
+
+  const number = Number(result);
+  return Number.isSafeInteger(number) ? number : 0;
+}
+
+async function stateSet(id, state) {
   const { error } = await db.from("bot_sessions").upsert({
     telegram_id: id,
     state,
     updated_at: new Date().toISOString()
   });
-  if (error) console.error("Session error:", error.message);
+
+  if (error) console.error("State:", error.message);
 }
 
-async function getState(id) {
+async function stateGet(id) {
   const { data, error } = await db
     .from("bot_sessions")
     .select("state")
@@ -72,42 +95,23 @@ async function getState(id) {
   return data?.state || {};
 }
 
-async function clearState(id) {
-  await setState(id, {});
+async function stateClear(id) {
+  await stateSet(id, {});
 }
 
-async function ensureUser(ctx) {
+async function saveUser(ctx) {
   const u = ctx.from;
 
   const { error } = await db.from("users").upsert({
     telegram_id: u.id,
     username: u.username || null,
     first_name: u.first_name || "کاربر"
-  }, { onConflict: "telegram_id" });
+  }, {
+    onConflict: "telegram_id",
+    ignoreDuplicates: false
+  });
 
-  if (error) console.error("User error:", error.message);
-}
-
-async function sendAdmin(text, keyboard) {
-  try {
-    await bot.telegram.sendMessage(
-      ADMIN_ID,
-      text,
-      keyboard ? keyboard : { parse_mode: "HTML" }
-    );
-  } catch (e) {
-    console.error("Admin message error:", e.message);
-  }
-}
-
-async function getBalance(id) {
-  const { data } = await db
-    .from("users")
-    .select("balance")
-    .eq("telegram_id", id)
-    .maybeSingle();
-
-  return Number(data?.balance || 0);
+  if (error) console.error("User:", error.message);
 }
 
 async function createOrder(values) {
@@ -118,82 +122,61 @@ async function createOrder(values) {
     .single();
 
   if (error) {
-    console.error("Order error:", error.message);
+    console.error("Order:", error.message);
     return null;
   }
 
   return data;
 }
 
-async function paymentButtons(orderId) {
-  return Markup.inlineKeyboard([
-    [Markup.button.callback("💳 کارت به کارت", `card:${orderId}`)],
-    [Markup.button.callback("👝 پرداخت با کیف پول", `wallet:${orderId}`)]
-  ]);
-}
-async function showPayment(ctx, order) {
-  await ctx.reply(
-    `🧾 وی پی ان ${money(order.package_gb)} گیگ\n` +
-    `${money(order.package_gb)} گیگ • نامحدود • تک کاربر\n` +
-    `💰 مبلغ: ${money(order.price)} تومان\n` +
-    `🔹 اسم سرویس: ${safe(order.service_name)}\n\n` +
-    `چطور پرداخت می‌کنی؟`,
-    await paymentButtons(order.id)
-  );
+async function sendAdmin(text, markup) {
+  try {
+    await bot.telegram.sendMessage(ADMIN_ID, text, markup || {});
+  } catch (e) {
+    console.error("Admin:", e.message);
+  }
 }
 
-async function cardInstructions(ctx, order) {
-  const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+async function getBalance(id) {
+  const { data, error } = await db
+    .from("users")
+    .select("balance")
+    .eq("telegram_id", id)
+    .maybeSingle();
 
-  await db.from("orders")
-    .update({
-      payment_method: order.payment_method,
-      expires_at: expires
-    })
-    .eq("id", order.id);
-
-  await ctx.reply(
-    `💳 کارت به کارت\n\n` +
-    `مبلغ: ${money(order.price)} تومان\n` +
-    `💡 در برنامه‌ی بانک به ریال بزن: ${money(order.price * 10)} ریال\n\n` +
-    `شماره‌ی کارت:\n${CARD}\n` +
-    `به نام: ${CARD_OWNER}\n\n` +
-    `⌛ این شماره ۱۰ دقیقه دیده می‌شود.\n\n` +
-    `بعد از واریز، عکس رسید را همین‌جا بفرست.\n` +
-    `🧾 شماره‌ی سفارش: ${order.id}`
-  );
-
-  await setState(ctx.from.id, {
-    type: "receipt",
-    orderId: order.id
-  });
+  if (error) console.error(error.message);
+  return Number(data?.balance || 0);
 }
 
-async function showHome(ctx) {
-  await clearState(ctx.from.id);
+async function home(ctx) {
+  await stateClear(ctx.from.id);
+
   await ctx.reply(
     "خیلی خوش اومدید به ربات Tawo امیدوارم از خریدتون لذت کافی رو ببرید💎",
-    mainKeyboard
+    keyboard
   );
 }
 
 async function showPackages(ctx) {
+  const buttons = packages.map(p => [
+    Markup.button.callback(
+      `وی پی ان ${p.gb} گیگ — ${money(p.price)} تومان`,
+      `pkg_${p.gb}`
+    )
+  ]);
+
+  buttons.push([
+    Markup.button.callback("حجم دلخواه🎁", "custom")
+  ]);
+
   await ctx.reply(
     "لطفا نوع کانفیگ خود را انتخاب کنید",
-    Markup.inlineKeyboard([
-      ...packages.map(p => [
-        Markup.button.callback(
-          `وی پی ان ${p.gb} گیگ — ${money(p.price)} تومان`,
-          `package:${p.gb}`
-        )
-      ]),
-      [Markup.button.callback("حجم دلخواه🎁", "custom")]
-    ])
+    Markup.inlineKeyboard(buttons)
   );
 }
 
-async function askName(ctx, gb, price, custom = false) {
-  await setState(ctx.from.id, {
+async function askServiceName(ctx, gb, price, custom) {
+  await stateSet(ctx.from.id, {
     type: "service_name",
     gb,
     price,
@@ -202,100 +185,158 @@ async function askName(ctx, gb, price, custom = false) {
 
   await ctx.reply(
     "✏️ اسم سرویست رو بنویس\n" +
-    "مثلاً «گوشی علی» یا «لپ‌تاپ». همین اسم توی «📦 سرویس‌های من» و برنامه‌ات دیده می‌شه (۲ تا ۲۴ حرف).\n\n" +
+    "مثلاً «گوشی علی» یا «لپ‌تاپ». همین اسم توی «سرویس‌های من» و برنامه‌ات دیده می‌شه (۲ تا ۲۴ حرف).\n\n" +
     "اگه نمی‌خوای، «بدون اسم» رو بزن تا خودکار یه اسم بذاریم.",
-    Markup.keyboard([["بدون اسم"]]).resize()
+    Markup.keyboard([["بدون اسم"], ["لغو"]]).resize()
   );
 }
 
-async function startCustom(ctx) {
-  await setState(ctx.from.id, { type: "custom_gb" });
+function paymentButtons(orderId) {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback(
+        "💳 کارت به کارت",
+        `card_${orderId}`
+      )
+    ],
+    [
+      Markup.button.callback(
+        "👝 پرداخت با کیف پول",
+        `wallet_${orderId}`
+      )
+    ]
+  ]);
+}
+
+async function showPayment(ctx, order) {
   await ctx.reply(
-    "لطفاً حجم دلخواه خود را به گیگابایت وارد کنید. مثال: ۴۰"
+    `🧾 وی پی ان ${money(order.package_gb)} گیگ\n` +
+    `${money(order.package_gb)} گیگ • نامحدود • تک کاربر\n` +
+    `💰 مبلغ: ${money(order.price)} تومان\n` +
+    `🔹 اسم سرویس: ${clean(order.service_name)}\n\n` +
+    "چطور پرداخت می‌کنی؟",
+    paymentButtons(order.id)
   );
 }
 
-async function walletMenu(ctx) {
+async function cardInstructions(ctx, order) {
+  const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+  const { error } = await db.from("orders")
+    .update({ expires_at: expires })
+    .eq("id", order.id);
+
+  if (error) console.error(error.message);
+
+  await stateSet(ctx.from.id, {
+    type: "receipt",
+    orderId: order.id
+  });
+
+  await ctx.reply(
+    "💳 کارت به کارت\n\n" +
+    `مبلغ: ${money(order.price)} تومان\n` +
+    `💡 در برنامه‌ی بانک به ریال بزن: ${money(order.price * 10)} ریال\n\n` +
+    `شماره‌ی کارت:\n${CARD}\n` +
+    `به نام: ${CARD_OWNER}\n\n` +
+    "⌛ این شماره ۱۰ دقیقه دیده می‌شود.\n\n" +
+    "بعد از واریز، عکس رسید را همین‌جا بفرست.\n" +
+    `🧾 شماره‌ی سفارش: ${order.id}`
+  );
+}
+
+async function showWallet(ctx) {
   const balance = await getBalance(ctx.from.id);
 
   await ctx.reply(
     `👝 کیف پول شما\n\nموجودی: ${money(balance)} تومان`,
     Markup.inlineKeyboard([
-      [Markup.button.callback("➕ افزایش موجودی با مبلغ دلخواه", "topup")]
+      [
+        Markup.button.callback(
+          "➕ افزایش موجودی با مبلغ دلخواه",
+          "topup"
+        )
+      ]
     ])
   );
 }
 
-async function myServices(ctx) {
-  const { data, error } = await db
-    .from("services")
+async function showServices(ctx) {
+  const { data, error } = await db.from("services")
     .select("*")
     .eq("telegram_id", ctx.from.id)
     .eq("status", "active")
     .order("created_at", { ascending: false });
 
   if (error) {
-    return ctx.reply("خطا در دریافت سرویس‌ها. لطفاً بعداً تلاش کنید.");
+    console.error(error.message);
+    return ctx.reply("خطا در دریافت سرویس‌ها.");
   }
 
-  if (!data || !data.length) {
+  if (!data || data.length === 0) {
     return ctx.reply("سرویسی ندارید🌀");
   }
 
   for (const s of data) {
     await ctx.reply(
       `📦 سرویس شما\n\n` +
-      `نام: ${safe(s.service_name)}\n` +
+      `نام: ${clean(s.service_name)}\n` +
       `حجم: ${money(s.volume_gb)} گیگ\n` +
-      `وضعیت: ${safe(s.status)}\n` +
       `لینک کانفیگ:\n${s.config_link || "هنوز ثبت نشده است"}`
     );
   }
 }
 
-async function account(ctx) {
-  const { data: user } = await db
-    .from("users")
+async function showAccount(ctx) {
+  const { data: user } = await db.from("users")
     .select("*")
     .eq("telegram_id", ctx.from.id)
     .maybeSingle();
 
-  const { count } = await db
-    .from("services")
+  const { count } = await db.from("services")
     .select("*", { count: "exact", head: true })
     .eq("telegram_id", ctx.from.id);
 
   await ctx.reply(
     `👤 حساب کاربری\n\n` +
-    `نام: ${safe(user?.first_name || ctx.from.first_name)}\n` +
-    `نام کاربری: @${safe(user?.username || "ندارد")}\n` +
+    `نام: ${clean(user?.first_name || ctx.from.first_name)}\n` +
+    `نام کاربری: ${user?.username ? "@" + clean(user.username) : "ندارد"}\n` +
     `UID: ${ctx.from.id}\n` +
-    `موجودی کیف پول: ${money(user?.balance)} تومان\n` +
-    `تعداد سرویس‌ها: ${money(count || 0)}\n` +
-    `تاریخ عضویت: ${user?.joined_at ? new Date(user.joined_at).toLocaleDateString("fa-IR") : "ثبت نشده"}`
+    `موجودی: ${money(user?.balance)} تومان\n` +
+    `تعداد سرویس‌ها: ${money(count || 0)}`
   );
 }
 
 async function renewMenu(ctx) {
-  const { data } = await db
-    .from("services")
-    .select("service_name,volume_gb")
+  const { data, error } = await db.from("services")
+    .select("*")
     .eq("telegram_id", ctx.from.id)
     .eq("status", "active");
 
-  if (!data || !data.length) {
+  if (error) {
+    console.error(error.message);
+    return ctx.reply("خطا در دریافت سرویس‌ها.");
+  }
+
+  if (!data || data.length === 0) {
     return ctx.reply(
       "سرویسی ندارید🌀",
       Markup.inlineKeyboard([
-        [Markup.button.callback("برای خریداری سرویس کلید کنید‼️", "buy")]
+        [
+          Markup.button.callback(
+            "برای خریداری سرویس کلید کنید‼️",
+            "buy"
+          )
+        ]
       ])
     );
   }
 
-  await setState(ctx.from.id, { type: "renew_name" });
+  await stateSet(ctx.from.id, { type: "renew_name" });
+
   await ctx.reply(
     "لطفا اسم سرویس خود را وارد کنید🙇\n\n" +
-    data.map(s => `• ${safe(s.service_name)} (${money(s.volume_gb)} گیگ)`).join("\n")
+    data.map(s => `• ${clean(s.service_name)}`).join("\n")
   );
 }
 
@@ -311,34 +352,38 @@ async function education(ctx) {
   );
 }
 
-// شروع ربات
+// شروع
 bot.start(async ctx => {
-  await ensureUser(ctx);
-  await showHome(ctx);
+  await saveUser(ctx);
+  await home(ctx);
 });
 
-bot.command("cancel", async ctx => {
-  await showHome(ctx);
-});
+bot.command("cancel", home);
 
-// دکمه‌های اصلی
+bot.hears("لغو", home);
 bot.hears("خرید اشتراک🛍️", showPackages);
 bot.hears("تمدید سرویس🗂️", renewMenu);
-bot.hears("سرویس های من🌀", myServices);
-bot.hears("کیف پول👝", walletMenu);
-bot.hears("پشتیبانی☎️", ctx =>
-  ctx.reply(
-    "برای ارتباط با پشتیبانی ایدی زیر را کلیک کنید",
-    Markup.inlineKeyboard([
-      [Markup.button.url("ارتباط با پشتیبانی", "https://t.me/twhanr")]
-    ])
-  )
-);
-bot.hears("حساب من👤", account);
+bot.hears("سرویس های من🌀", showServices);
+bot.hears("کیف پول👝", showWallet);
+bot.hears("حساب من👤", showAccount);
 bot.hears("اموزش اتصال📲", education);
 
+bot.hears("پشتیبانی☎️", ctx => {
+  return ctx.reply(
+    "برای ارتباط با پشتیبانی ایدی زیر را کلیک کنید",
+    Markup.inlineKeyboard([
+      [
+        Markup.button.url(
+          "ارتباط با پشتیبانی",
+          `https://t.me/${SUPPORT}`
+        )
+      ]
+    ])
+  );
+});
+
 // انتخاب بسته
-bot.action(/^package:(\d+)$/, async ctx => {
+bot.action(/^pkg_(\d+)$/, async ctx => {
   await ctx.answerCbQuery();
 
   const gb = Number(ctx.match[1]);
@@ -346,7 +391,7 @@ bot.action(/^package:(\d+)$/, async ctx => {
 
   if (!pack) return;
 
-  await askName(ctx, gb, pack.price);
+  await askServiceName(ctx, gb, pack.price, false);
 });
 
 bot.action("buy", async ctx => {
@@ -354,97 +399,138 @@ bot.action("buy", async ctx => {
   await showPackages(ctx);
 });
 
+// حجم دلخواه
 bot.action("custom", async ctx => {
   await ctx.answerCbQuery();
-  await startCustom(ctx);
+
+  await stateSet(ctx.from.id, {
+    type: "custom_gb"
+  });
+
+  await ctx.reply(
+    "لطفاً حجم دلخواه خود را به گیگابایت وارد کنید. مثال: ۴۰"
+  );
 });
 
 // افزایش کیف پول
 bot.action("topup", async ctx => {
   await ctx.answerCbQuery();
-  await setState(ctx.from.id, { type: "topup_amount" });
-  await ctx.reply("لطفا مبلغ دلخواه خود را وارد کنید💤 مثال: ۱۰۰٫۰۰۰🕸️");
+
+  await stateSet(ctx.from.id, {
+    type: "topup_amount"
+  });
+
+  await ctx.reply(
+    "لطفا مبلغ دلخواه خود را وارد کنید💤 مثال: ۱۰۰٫۰۰۰🕸️"
+  );
 });
 
-// انتخاب پرداخت کارت
-bot.action(/^card:(\d+)$/, async ctx => {
+// کارت به کارت
+bot.action(/^card_(\d+)$/, async ctx => {
   await ctx.answerCbQuery();
 
-  const id = Number(ctx.match[1]);
+  const orderId = Number(ctx.match[1]);
 
   const { data: order } = await db.from("orders")
     .select("*")
-    .eq("id", id)
+    .eq("id", orderId)
     .eq("telegram_id", ctx.from.id)
     .eq("status", "pending")
     .maybeSingle();
 
-  if (!order) return ctx.reply("این سفارش معتبر نیست یا قبلاً پرداخت شده است.");
+  if (!order) {
+    return ctx.reply("این سفارش معتبر نیست یا قبلاً بررسی شده است.");
+  }
 
-  await db.from("orders").update({
-    payment_method: "card"
-  }).eq("id", id);
+  const { error } = await db.from("orders")
+    .update({ payment_method: "card" })
+    .eq("id", orderId)
+    .eq("status", "pending");
+
+  if (error) {
+    console.error(error.message);
+    return ctx.reply("خطا در انتخاب روش پرداخت.");
+  }
 
   order.payment_method = "card";
   await cardInstructions(ctx, order);
 });
 
 // پرداخت کیف پول
-bot.action(/^wallet:(\d+)$/, async ctx => {
+bot.action(/^wallet_(\d+)$/, async ctx => {
   await ctx.answerCbQuery();
 
-  const id = Number(ctx.match[1]);
+  const orderId = Number(ctx.match[1]);
 
   const { data: order } = await db.from("orders")
     .select("*")
-    .eq("id", id)
+    .eq("id", orderId)
     .eq("telegram_id", ctx.from.id)
     .eq("status", "pending")
     .maybeSingle();
 
-  if (!order) return ctx.reply("این سفارش معتبر نیست یا قبلاً پرداخت شده است.");
+  if (!order) {
+    return ctx.reply("این سفارش معتبر نیست یا قبلاً پرداخت شده است.");
+  }
 
-  await db.from("orders").update({
-    payment_method: "wallet"
-  }).eq("id", id);
+  const { error: updateError } = await db.from("orders")
+    .update({ payment_method: "wallet" })
+    .eq("id", orderId)
+    .eq("status", "pending");
 
-  const { data: result, error } = await db.rpc("pay_order_with_wallet", {
-    p_order_id: id
-  });
+  if (updateError) {
+    console.error(updateError.message);
+    return ctx.reply("خطا در انتخاب روش پرداخت.");
+  }
+
+  const { data: paid, error } = await db.rpc(
+    "pay_order_with_wallet",
+    { p_order_id: orderId }
+  );
 
   if (error) {
     console.error(error.message);
-    return ctx.reply("خطا در پرداخت. لطفاً دوباره تلاش کنید.");
+    return ctx.reply("خطا در پرداخت کیف پول.");
   }
 
-  if (!result) {
-    return ctx.reply("موجودی کیف پول شما کافی نیست یا سفارش قابل پرداخت نیست.");
+  if (!paid) {
+    return ctx.reply(
+      "موجودی کیف پول کافی نیست یا سفارش قبلاً پرداخت شده است."
+    );
   }
 
   await ctx.reply(
-    "✅ پرداخت با موفقیت انجام شد.\n\nسفارش شما برای ارسال کانفیگ به مدیر ارسال شد."
+    "✅ پرداخت با موفقیت انجام شد.\nکانفیگ شما پس از آماده‌سازی ارسال می‌شود."
   );
 
   await sendAdmin(
-    `💰 سفارش با کیف پول پرداخت شد\n\n` +
-    `شماره سفارش: ${id}\n` +
-    `کاربر: ${ctx.from.id}\n` +
-    `نام سرویس: ${safe(order.service_name)}\n` +
-    `حجم: ${order.package_gb} گیگ\n` +
+    `💰 سفارش پرداخت‌شده با کیف پول\n\n` +
+    `شماره سفارش: ${orderId}\n` +
+    `شناسه کاربر: ${ctx.from.id}\n` +
+    `نام سرویس: ${clean(order.service_name)}\n` +
+    `حجم: ${money(order.package_gb)} گیگ\n` +
     `مبلغ: ${money(order.price)} تومان`,
     Markup.inlineKeyboard([
-      [Markup.button.callback("📤 ارسال کانفیگ", `deliver:${id}`)]
+      [
+        Markup.button.callback(
+          "📤 ارسال کانفیگ",
+          `deliver_${orderId}`
+        )
+      ]
     ])
   );
 });
 
-// دریافت پیام‌های متنی و رسید
+// دریافت پیام‌ها
 bot.on("message", async ctx => {
   const id = ctx.from.id;
-  const state = await getState(id);
+  const state = await stateGet(id);
 
+  // رسید پرداخت
   if (ctx.message.photo && state.type === "receipt") {
-    const fileId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
+    const fileId = ctx.message.photo[
+      ctx.message.photo.length - 1
+    ].file_id;
 
     const { data: order } = await db.from("orders")
       .select("*")
@@ -454,40 +540,57 @@ bot.on("message", async ctx => {
       .maybeSingle();
 
     if (!order) {
-      await clearState(id);
-      return ctx.reply("این سفارش معتبر نیست یا قبلاً رسید آن ثبت شده است.");
+      await stateClear(id);
+      return ctx.reply("این سفارش معتبر نیست یا قبلاً بررسی شده است.");
     }
 
-    if (order.expires_at && new Date(order.expires_at) < new Date()) {
-      await clearState(id);
-      return ctx.reply("مهلت این سفارش تمام شده است. لطفاً دوباره سفارش ثبت کنید.");
+    if (
+      order.expires_at &&
+      new Date(order.expires_at).getTime() < Date.now()
+    ) {
+      await stateClear(id);
+      return ctx.reply("مهلت سفارش تمام شده است. لطفاً دوباره سفارش بدهید.");
     }
 
-    const { error } = await db.from("orders")
+    const { data: updated, error } = await db.from("orders")
       .update({
         receipt_file_id: fileId,
         status: "awaiting_approval"
       })
       .eq("id", order.id)
-      .eq("status", "pending");
+      .eq("status", "pending")
+      .select("id");
 
-    if (error) {
-      console.error(error.message);
-      return ctx.reply("ثبت رسید انجام نشد. دوباره تلاش کنید.");
+    if (error || !updated || updated.length === 0) {
+      console.error(error?.message);
+      return ctx.reply("ثبت رسید انجام نشد یا قبلاً ثبت شده است.");
     }
 
-    await clearState(id);
-    await ctx.reply("🧾 رسید شما دریافت شد و برای بررسی به مدیریت ارسال شد.");
+    await stateClear(id);
+
+    await ctx.reply(
+      "🧾 رسید شما دریافت شد و برای بررسی به مدیریت ارسال شد."
+    );
 
     await sendAdmin(
       `🧾 رسید پرداخت جدید\n\n` +
       `شماره سفارش: ${order.id}\n` +
       `شناسه کاربر: ${id}\n` +
       `مبلغ: ${money(order.price)} تومان\n` +
-      `نوع پرداخت: ${order.payment_method}`,
+      `نوع پرداخت: ${clean(order.payment_method)}`,
       Markup.inlineKeyboard([
-        [Markup.button.callback("✅ تأیید پرداخت", `approve:${order.id}`)],
-        [Markup.button.callback("❌ رد رسید", `reject:${order.id}`)]
+        [
+          Markup.button.callback(
+            "✅ تأیید پرداخت",
+            `approve_${order.id}`
+          )
+        ],
+        [
+          Markup.button.callback(
+            "❌ رد رسید",
+            `reject_${order.id}`
+          )
+        ]
       ])
     );
 
@@ -495,118 +598,11 @@ bot.on("message", async ctx => {
     return;
   }
 
-  if (isAdmin(ctx) && state.type === "admin_config") {
-    const config = ctx.message.text;
-
-    if (!config || !config.trim()) {
-      return ctx.reply("لطفاً لینک کانفیگ را به صورت متن ارسال کنید.");
-    }
-
-    const orderId = state.orderId;
-
-    const { data: order } = await db.from("orders")
-      .select("*")
-      .eq("id", orderId)
-      .maybeSingle();
-
-    if (!order) {
-      await clearState(id);
-      return ctx.reply("سفارش پیدا نشد.");
-    }
-
-    const { error } = await db.from("services").insert({
-      telegram_id: order.telegram_id,
-      service_name: order.service_name,
-      volume_gb: order.package_gb,
-      config_link: config.trim(),
-      status: "active"
-    });
-
-    if (error) {
-      console.error(error.message);
-      return ctx.reply("ثبت سرویس با خطا مواجه شد.");
-    }
-
-    await db.from("orders")
-      .update({ status: "completed" })
-      .eq("id", orderId);
-
-    await clearState(id);
-
-    await bot.telegram.sendMessage(
-      order.telegram_id,
-      `🎉 کانفیگ شما آماده شد!\n\n` +
-      `نام سرویس: ${safe(order.service_name)}\n` +
-      `حجم: ${money(order.package_gb)} گیگ\n\n` +
-      `لینک اتصال:\n${config.trim()}`
-    );
-
-    return ctx.reply("✅ کانفیگ با موفقیت برای مشتری ارسال شد.");
-  }
-
-  if (isAdmin(ctx) && state.type === "admin_custom_price") {
-    const price = parseAmount(ctx.message.text);
-
-    if (!price || price <= 0) {
-      return ctx.reply("مبلغ معتبر وارد کنید.");
-    }
-
-    const { data: order } = await db.from("orders")
-      .select("*")
-      .eq("id", state.orderId)
-      .maybeSingle();
-
-    if (!order) {
-      await clearState(id);
-      return ctx.reply("سفارش پیدا نشد.");
-    }
-
-    await db.from("orders")
-      .update({ price, status: "pending" })
-      .eq("id", order.id);
-
-    await clearState(id);
-
-    await bot.telegram.sendMessage(
-      order.telegram_id,
-      `💎 قیمت حجم دلخواه شما مشخص شد.\n\n` +
-      `حجم: ${money(order.package_gb)} گیگ\n` +
-      `مبلغ: ${money(price)} تومان\n` +
-      `نام سرویس: ${safe(order.service_name)}\n\n` +
-      `روش پرداخت را انتخاب کنید:`,
-      await paymentButtons(order.id)
-    );
-
-    return ctx.reply("قیمت برای مشتری ارسال شد.");
-  }
-
-  if (isAdmin(ctx) && state.type === "admin_renew") {
-    await clearState(id);
-
-    const orderId = state.orderId;
-    const { data: order } = await db.from("orders")
-      .select("*")
-      .eq("id", orderId)
-      .maybeSingle();
-
-    if (order) {
-      await db.from("orders")
-        .update({ status: "completed" })
-        .eq("id", orderId);
-
-      await bot.telegram.sendMessage(
-        order.telegram_id,
-        `✅ درخواست تمدید سرویس شما توسط مدیریت بررسی شد.\nبرای دریافت جزئیات با پشتیبانی ${SUPPORT} ارتباط بگیرید.`
-      );
-    }
-
-    return ctx.reply("درخواست تمدید بررسی شد.");
-  }
-
   if (typeof ctx.message.text !== "string") return;
 
   const text = ctx.message.text.trim();
 
+  // ورود نام سرویس
   if (state.type === "service_name") {
     const name = text === "بدون اسم"
       ? `Tawo-${id}-${Date.now().toString().slice(-4)}`
@@ -626,19 +622,29 @@ bot.on("message", async ctx => {
         status: "custom_quote_requested"
       });
 
-      if (!order) return ctx.reply("ثبت درخواست انجام نشد.");
+      if (!order) {
+        return ctx.reply("ثبت درخواست انجام نشد.");
+      }
 
-      await clearState(id);
-      await ctx.reply("درخواست حجم دلخواه شما برای مدیریت ارسال شد. پس از تعیین قیمت، پیام دریافت می‌کنید.", mainKeyboard);
+      await stateClear(id);
+      await ctx.reply(
+        "درخواست حجم دلخواه شما برای مدیریت ارسال شد. بعد از تعیین قیمت پیام دریافت می‌کنید.",
+        keyboard
+      );
 
       await sendAdmin(
         `🎁 درخواست حجم دلخواه\n\n` +
         `شماره سفارش: ${order.id}\n` +
         `کاربر: ${id}\n` +
-        `حجم: ${state.gb} گیگ\n` +
-        `نام سرویس: ${safe(name)}`,
+        `حجم: ${money(state.gb)} گیگ\n` +
+        `نام سرویس: ${clean(name)}`,
         Markup.inlineKeyboard([
-          [Markup.button.callback("💰 تعیین قیمت", `customprice:${order.id}`)]
+          [
+            Markup.button.callback(
+              "💰 تعیین قیمت",
+              `price_${order.id}`
+            )
+          ]
         ])
       );
 
@@ -653,30 +659,32 @@ bot.on("message", async ctx => {
       status: "pending"
     });
 
-    if (!order) return ctx.reply("ثبت سفارش انجام نشد.");
-
-    await clearState(id);
-    await showPayment(ctx, order);
-    return;
-  }
-
-  if (state.type === "custom_gb") {
-    const gb = parseAmount(text);
-
-    if (!gb || gb < 1 || gb > 10000) {
-      return ctx.reply("لطفاً یک حجم معتبر بین ۱ تا ۱۰۰۰۰ گیگ وارد کنید.");
+    if (!order) {
+      return ctx.reply("ثبت سفارش انجام نشد.");
     }
 
-    await setState(id, { type: "service_name", gb, price: 0, custom: true });
-    await ctx.reply("حجم ثبت شد. حالا اسم سرویس را وارد کنید.");
+    await stateClear(id);
+    return showPayment(ctx, order);
+  }
+
+  // حجم دلخواه
+  if (state.type === "custom_gb") {
+    const gb = parseNumber(text);
+
+    if (gb < 1 || gb > 10000) {
+      return ctx.reply("حجم باید عددی بین ۱ تا ۱۰۰۰۰ باشد.");
+    }
+
+    await askServiceName(ctx, gb, 0, true);
     return;
   }
 
+  // شارژ کیف پول
   if (state.type === "topup_amount") {
-    const amount = parseAmount(text);
+    const amount = parseNumber(text);
 
-    if (!amount || amount < 1000) {
-      return ctx.reply("لطفاً مبلغ معتبر و حداقل ۱۰۰۰ تومان وارد کنید.");
+    if (amount < 1000) {
+      return ctx.reply("مبلغ باید حداقل ۱۰۰۰ تومان باشد.");
     }
 
     const order = await createOrder({
@@ -688,12 +696,14 @@ bot.on("message", async ctx => {
       status: "pending"
     });
 
-    if (!order) return ctx.reply("ثبت درخواست انجام نشد.");
+    if (!order) {
+      return ctx.reply("ثبت درخواست انجام نشد.");
+    }
 
-    await cardInstructions(ctx, order);
-    return;
+    return cardInstructions(ctx, order);
   }
 
+  // تمدید سرویس
   if (state.type === "renew_name") {
     const { data: service } = await db.from("services")
       .select("*")
@@ -703,7 +713,7 @@ bot.on("message", async ctx => {
       .maybeSingle();
 
     if (!service) {
-      return ctx.reply("سرویسی با این نام پیدا نشد. نام سرویس را دقیق وارد کنید.");
+      return ctx.reply("سرویسی با این نام پیدا نشد. نام را دقیق وارد کنید.");
     }
 
     const order = await createOrder({
@@ -715,34 +725,154 @@ bot.on("message", async ctx => {
       status: "renewal_requested"
     });
 
-    if (!order) return ctx.reply("ثبت درخواست تمدید انجام نشد.");
+    if (!order) {
+      return ctx.reply("ثبت درخواست تمدید انجام نشد.");
+    }
 
-    await clearState(id);
-    await ctx.reply("درخواست تمدید شما برای مدیریت ارسال شد. به‌زودی بررسی می‌شود.", mainKeyboard);
+    await stateClear(id);
+
+    await ctx.reply(
+      "درخواست تمدید شما برای مدیریت ارسال شد.",
+      keyboard
+    );
 
     await sendAdmin(
-      `🗂️ درخواست تمدید سرویس\n\n` +
+      `🗂️ درخواست تمدید\n\n` +
       `شماره سفارش: ${order.id}\n` +
       `کاربر: ${id}\n` +
-      `نام سرویس: ${safe(service.service_name)}\n` +
+      `سرویس: ${clean(service.service_name)}\n` +
       `حجم: ${money(service.volume_gb)} گیگ`,
       Markup.inlineKeyboard([
-        [Markup.button.callback("✅ ثبت تمدید", `renewdone:${order.id}`)]
+        [
+          Markup.button.callback(
+            "✅ ثبت تمدید",
+            `renew_${order.id}`
+          )
+        ]
       ])
     );
 
     return;
   }
 
-  // دستورات متنی مدیریت
-  if (isAdmin(ctx) && text === "/admin") {
-    return ctx.reply("پنل مدیریت فعال است.");
+  // دریافت کانفیگ توسط مدیر
+  if (admin(ctx) && state.type === "admin_config") {
+    const config = text.trim();
+    const orderId = state.orderId;
+
+    const { data: order } = await db.from("orders")
+      .select("*")
+      .eq("id", orderId)
+      .eq("status", "paid")
+      .maybeSingle();
+
+    if (!order) {
+      await stateClear(id);
+      return ctx.reply("سفارش پرداخت‌شده پیدا نشد.");
+    }
+
+    const { error } = await db.from("services").insert({
+      telegram_id: order.telegram_id,
+      service_name: order.service_name,
+      volume_gb: order.package_gb,
+      config_link: config,
+      status: "active"
+    });
+
+    if (error) {
+      console.error(error.message);
+      return ctx.reply("ثبت سرویس با خطا مواجه شد.");
+    }
+
+    await db.from("orders")
+      .update({ status: "completed" })
+      .eq("id", orderId);
+
+    await stateClear(id);
+
+    await bot.telegram.sendMessage(
+      order.telegram_id,
+      `🎉 کانفیگ شما آماده شد!\n\n` +
+      `نام سرویس: ${clean(order.service_name)}\n` +
+      `حجم: ${money(order.package_gb)} گیگ\n\n` +
+      `لینک اتصال:\n${config}`
+    );
+
+    return ctx.reply("✅ کانفیگ برای مشتری ارسال شد.");
+  }
+
+  // تعیین قیمت حجم دلخواه توسط مدیر
+  if (admin(ctx) && state.type === "admin_price") {
+    const price = parseNumber(text);
+
+    if (price < 1) {
+      return ctx.reply("قیمت معتبر وارد کنید.");
+    }
+
+    const { data: order } = await db.from("orders")
+      .select("*")
+      .eq("id", state.orderId)
+      .eq("status", "custom_quote_requested")
+      .maybeSingle();
+
+    if (!order) {
+      await stateClear(id);
+      return ctx.reply("درخواست پیدا نشد.");
+    }
+
+    await db.from("orders")
+      .update({
+        price,
+        status: "pending"
+      })
+      .eq("id", order.id);
+
+    await stateClear(id);
+
+    await bot.telegram.sendMessage(
+      order.telegram_id,
+      `💎 قیمت حجم دلخواه شما مشخص شد.\n\n` +
+      `حجم: ${money(order.package_gb)} گیگ\n` +
+      `مبلغ: ${money(price)} تومان\n` +
+      `نام سرویس: ${clean(order.service_name)}\n\n` +
+      "روش پرداخت را انتخاب کنید:",
+      paymentButtons(order.id)
+    );
+
+    return ctx.reply("قیمت برای مشتری ارسال شد.");
+  }
+
+  // ثبت تمدید توسط مدیر
+  if (admin(ctx) && state.type === "admin_renew") {
+    const { data: order } = await db.from("orders")
+      .select("*")
+      .eq("id", state.orderId)
+      .eq("status", "renewal_requested")
+      .maybeSingle();
+
+    if (!order) {
+      await stateClear(id);
+      return ctx.reply("درخواست تمدید پیدا نشد.");
+    }
+
+    await db.from("orders")
+      .update({ status: "completed" })
+      .eq("id", order.id);
+
+    await stateClear(id);
+
+    await bot.telegram.sendMessage(
+      order.telegram_id,
+      `درخواست تمدید سرویس ${clean(order.service_name)} بررسی شد.\nبرای دریافت جزئیات با پشتیبانی ${SUPPORT} ارتباط بگیرید.`
+    );
+
+    return ctx.reply("درخواست تمدید ثبت شد.");
   }
 });
 
-// دکمه‌های مدیریت
-bot.action(/^approve:(\d+)$/, async ctx => {
-  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
+// تأیید رسید توسط مدیر
+bot.action(/^approve_(\d+)$/, async ctx => {
+  if (!admin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
 
   await ctx.answerCbQuery();
 
@@ -754,53 +884,66 @@ bot.action(/^approve:(\d+)$/, async ctx => {
     .eq("status", "awaiting_approval")
     .maybeSingle();
 
-  if (!order) return ctx.reply("این سفارش قبلاً بررسی شده یا وجود ندارد.");
+  if (!order) {
+    return ctx.reply("این سفارش قبلاً بررسی شده است.");
+  }
 
   if (order.payment_method === "wallet_topup") {
-    const { data: result, error } = await db.rpc("approve_wallet_topup", {
-      p_order_id: id
-    });
+    const { data: result, error } = await db.rpc(
+      "approve_wallet_topup",
+      { p_order_id: id }
+    );
 
     if (error) {
       console.error(error.message);
       return ctx.reply("خطا در تأیید شارژ کیف پول.");
     }
 
-    if (!result) return ctx.reply("این رسید قبلاً بررسی شده است.");
+    if (!result) {
+      return ctx.reply("این رسید قبلاً بررسی شده است.");
+    }
 
     await bot.telegram.sendMessage(
       order.telegram_id,
       `✅ شارژ کیف پول شما تأیید شد.\nمبلغ ${money(order.price)} تومان به کیف پول اضافه شد.`
     );
 
-    return ctx.editMessageText(`✅ شارژ کیف پول سفارش ${id} تأیید شد.`);
+    return ctx.editMessageText(
+      `✅ شارژ کیف پول سفارش ${id} تأیید شد.`
+    );
   }
 
-  const { error } = await db.from("orders")
+  const { data: updated, error } = await db.from("orders")
     .update({ status: "paid" })
     .eq("id", id)
-    .eq("status", "awaiting_approval");
+    .eq("status", "awaiting_approval")
+    .select("id");
 
-  if (error) {
-    console.error(error.message);
-    return ctx.reply("خطا در تأیید سفارش.");
+  if (error || !updated || updated.length === 0) {
+    return ctx.reply("تأیید سفارش انجام نشد.");
   }
 
   await bot.telegram.sendMessage(
     order.telegram_id,
-    "✅ پرداخت شما تأیید شد. کانفیگ پس از آماده‌سازی برای شما ارسال می‌شود."
+    "✅ پرداخت شما تأیید شد. کانفیگ پس از آماده‌سازی ارسال می‌شود."
   );
 
   await ctx.editMessageText(
-    `✅ پرداخت سفارش ${id} تأیید شد.\nبرای تحویل کانفیگ روی دکمه زیر بزنید.`,
+    `✅ پرداخت سفارش ${id} تأیید شد.`,
     Markup.inlineKeyboard([
-      [Markup.button.callback("📤 ارسال کانفیگ", `deliver:${id}`)]
+      [
+        Markup.button.callback(
+          "📤 ارسال کانفیگ",
+          `deliver_${id}`
+        )
+      ]
     ])
   );
 });
 
-bot.action(/^reject:(\d+)$/, async ctx => {
-  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
+// رد رسید
+bot.action(/^reject_(\d+)$/, async ctx => {
+  if (!admin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
 
   await ctx.answerCbQuery();
 
@@ -812,12 +955,19 @@ bot.action(/^reject:(\d+)$/, async ctx => {
     .eq("status", "awaiting_approval")
     .maybeSingle();
 
-  if (!order) return ctx.reply("این سفارش قبلاً بررسی شده است.");
+  if (!order) {
+    return ctx.reply("این سفارش قبلاً بررسی شده است.");
+  }
 
-  await db.from("orders")
+  const { data: updated } = await db.from("orders")
     .update({ status: "rejected" })
     .eq("id", id)
-    .eq("status", "awaiting_approval");
+    .eq("status", "awaiting_approval")
+    .select("id");
+
+  if (!updated || updated.length === 0) {
+    return ctx.reply("رسید قبلاً بررسی شده است.");
+  }
 
   await bot.telegram.sendMessage(
     order.telegram_id,
@@ -827,21 +977,25 @@ bot.action(/^reject:(\d+)$/, async ctx => {
   await ctx.editMessageText(`❌ رسید سفارش ${id} رد شد.`);
 });
 
-bot.action(/^deliver:(\d+)$/, async ctx => {
-  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
+// ارسال کانفیگ
+bot.action(/^deliver_(\d+)$/, async ctx => {
+  if (!admin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
 
   await ctx.answerCbQuery();
+
   const id = Number(ctx.match[1]);
 
   const { data: order } = await db.from("orders")
     .select("*")
     .eq("id", id)
-    .in("status", ["paid", "completed"])
+    .eq("status", "paid")
     .maybeSingle();
 
-  if (!order) return ctx.reply("سفارش پرداخت‌شده پیدا نشد.");
+  if (!order) {
+    return ctx.reply("سفارش پرداخت‌شده پیدا نشد.");
+  }
 
-  await setState(ctx.from.id, {
+  await stateSet(ctx.from.id, {
     type: "admin_config",
     orderId: id
   });
@@ -851,112 +1005,87 @@ bot.action(/^deliver:(\d+)$/, async ctx => {
   );
 });
 
-bot.action(/^customprice:(\d+)$/, async ctx => {
-  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
+// تعیین قیمت
+bot.action(/^price_(\d+)$/, async ctx => {
+  if (!admin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
 
   await ctx.answerCbQuery();
-  const id = Number(ctx.match[1]);
 
-  await setState(ctx.from.id, {
-    type: "admin_custom_price",
-    orderId: id
+  await stateSet(ctx.from.id, {
+    type: "admin_price",
+    orderId: Number(ctx.match[1])
   });
 
-  await ctx.reply(`قیمت نهایی سفارش ${id} را به تومان وارد کنید.`);
+  await ctx.reply(
+    `قیمت نهایی سفارش ${ctx.match[1]} را به تومان وارد کنید.`
+  );
 });
 
-bot.action(/^renewdone:(\d+)$/, async ctx => {
-  if (!isAdmin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
+// تمدید
+bot.action(/^renew_(\d+)$/, async ctx => {
+  if (!admin(ctx)) return ctx.answerCbQuery("دسترسی ندارید.");
 
   await ctx.answerCbQuery();
-  const id = Number(ctx.match[1]);
 
-  const { data: order } = await db.from("orders")
-    .select("*")
-    .eq("id", id)
-    .eq("status", "renewal_requested")
-    .maybeSingle();
+  await stateSet(ctx.from.id, {
+    type: "admin_renew",
+    orderId: Number(ctx.match[1])
+  });
 
-  if (!order) return ctx.reply("درخواست تمدید پیدا نشد یا قبلاً بررسی شده است.");
-
-  await db.from("orders")
-    .update({ status: "completed" })
-    .eq("id", id);
-
-  await bot.telegram.sendMessage(
-    order.telegram_id,
-    `✅ درخواست تمدید سرویس ${safe(order.service_name)} ثبت شد.\nبرای دریافت جزئیات با پشتیبانی ${SUPPORT} ارتباط بگیرید.`
+  await ctx.reply(
+    "برای ثبت تمدید، یک پیام متنی بفرستید."
   );
-
-  await ctx.editMessageText(`✅ درخواست تمدید ${id} ثبت شد.`);
 });
 
-// تبدیل اعداد فارسی و عربی به انگلیسی
-function parseAmount(value) {
-  const map = {
-    "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
-    "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
-    "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
-    "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9"
-  };
-
-  const normalized = String(value).replace(/[۰-۹٠-٩]/g, c => map[c])
-    .replace(/[,.،٬٫\s]/g, "");
-
-  if (!/^\d+$/.test(normalized)) return 0;
-
-  const number = Number(normalized);
-  return Number.isSafeInteger(number) ? number : 0;
-}
-
-// خطاهای ربات
 bot.catch((err, ctx) => {
-  console.error("Bot error:", err);
+  console.error("BOT ERROR:", err);
+
   if (ctx) {
-    ctx.reply("یک خطای موقت رخ داد. لطفاً دوباره تلاش کنید.").catch(() => {});
+    ctx.reply("خطای موقت رخ داد. لطفاً دوباره تلاش کنید.")
+      .catch(() => {});
   }
 });
-
-// راه‌اندازی وب‌سرور و وب‌هوک
-app.use(express.json());
 
 app.get("/", (req, res) => {
   res.send("TAWOVPN Bot is running.");
 });
 
 if (process.env.RENDER_EXTERNAL_URL) {
-  const secret = process.env.WEBHOOK_SECRET;
-
-  if (!secret) {
-    throw new Error("WEBHOOK_SECRET باید در تنظیمات Render ثبت شود.");
+  if (!WEBHOOK_SECRET) {
+    throw new Error("WEBHOOK_SECRET is missing");
   }
 
-  const webhookPath = `/telegram/${secret}`;
+  const path = `/telegram/${WEBHOOK_SECRET}`;
 
-  app.post(webhookPath, (req, res) => {
-    bot.handleUpdate(req.body, res);
+  app.post(path, async (req, res) => {
+    try {
+      await bot.handleUpdate(req.body);
+      res.sendStatus(200);
+    } catch (error) {
+      console.error("Webhook:", error);
+      res.sendStatus(500);
+    }
   });
 
   app.listen(PORT, async () => {
     try {
       await bot.telegram.setWebhook(
-        `${process.env.RENDER_EXTERNAL_URL}${webhookPath}`
+        `${process.env.RENDER_EXTERNAL_URL}${path}`
       );
-      console.log("TAWOVPN webhook started.");
+      console.log("TAWOVPN webhook started");
     } catch (error) {
-      console.error("Webhook error:", error);
+      console.error("Webhook setup:", error);
     }
   });
 } else {
   app.listen(PORT, () => {
-    console.log("TAWOVPN server started.");
+    console.log("TAWOVPN server started");
   });
 
-  bot.launch().then(() => {
-    console.log("TAWOVPN polling started.");
-  }).catch(console.error);
+  bot.launch()
+    .then(() => console.log("TAWOVPN polling started"))
+    .catch(console.error);
 }
 
 process.once("SIGINT", () => bot.stop("SIGINT"));
 process.once("SIGTERM", () => bot.stop("SIGTERM"));
-```
